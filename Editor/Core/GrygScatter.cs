@@ -305,8 +305,8 @@ public class GrygScatter : EditorWindow
 			SavePrefs();
 			if (m_HasPendingPreview)
 			{
+				// Only update the volume; objects are re-scattered when Preview is clicked
 				m_CachedCenter = ResolveCurrentCenter(GetTopLevelTargets());
-				RunPreview(GetTopLevelTargets());
 			}
 			SceneView.RepaintAll();
 		}
@@ -513,8 +513,8 @@ public class GrygScatter : EditorWindow
 			previewCenter = newCenter;
 			if (m_HasPendingPreview)
 			{
+				// Only move the volume; objects are re-scattered when Preview is clicked
 				m_CachedCenter = newCenter;
-				RunPreview(currentTargets);
 			}
 			Repaint();
 		}
