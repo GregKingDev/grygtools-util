@@ -1,3 +1,4 @@
+using GrygTools.Utils.Placement;
 using System.Collections.Generic;
 using UnityEditor;
 using UnityEditorInternal;
@@ -11,18 +12,11 @@ public class GrygScatter : EditorWindow
 		Prefab
 	}
 
-	private enum AreaMode
+	private enum SurfaceMode
 	{
-		Radius,
-		Volume
-	}
-
-	private enum RadiusAxes
-	{
-		XZ,
-		XY,
-		YZ,
-		XYZ
+		None,
+		LiftAboveCollisions,
+		DropToSurface
 	}
 
 	private enum CenterMode
@@ -39,8 +33,6 @@ public class GrygScatter : EditorWindow
 	}
 
 	private const string k_PrefPrefix = "GoScatter_";
-	private const int k_MaxPlacementAttempts = 40;
-	private const int k_MaxLiftPasses = 8;
 	private const float k_PreviewLineWidth = 3.5f;
 	private const int k_CircleSegments = 64;
 
@@ -53,17 +45,20 @@ public class GrygScatter : EditorWindow
 	private Transform m_AnchorTransform = null;
 	private Vector3 m_CustomCenter = Vector3.zero;
 
-	private AreaMode m_AreaMode = AreaMode.Radius;
+	private ScatterShape m_AreaMode = ScatterShape.Radius;
 	private RadiusAxes m_RadiusAxes = RadiusAxes.XZ;
 	private float m_Radius = 5f;
+	private float m_DropHeight = 10f;
 	private Vector3 m_VolumeSize = new Vector3(10f, 10f, 10f);
 	private float m_MinSpacing = 0f;
 
 	private bool m_RandomScatter = false;
 	private bool m_IncludeInactive = false;
-	private bool m_MoveAboveCollisions = false;
+	private SurfaceMode m_SurfaceMode = SurfaceMode.None;
 	private float m_SurfaceOffset = 0f;
 	private LayerMask m_CollisionMask = ~0;
+	private LayerMask m_BlockerMask = 0;
+	private float m_MaxSlope = 90f;
 
 	private bool m_ShowPreviewAppearance = false;
 	private Color m_PreviewColor = new Color(0.15f, 0.9f, 1f, 1f);
@@ -243,9 +238,9 @@ public class GrygScatter : EditorWindow
 		GUILayout.Label("Area Setup", EditorStyles.boldLabel);
 		EditorGUILayout.Space(2);
 
-		m_AreaMode = (AreaMode)EditorGUILayout.EnumPopup("Area Mode", m_AreaMode);
+		m_AreaMode = (ScatterShape)EditorGUILayout.EnumPopup("Area Mode", m_AreaMode);
 
-		if (m_AreaMode == AreaMode.Radius)
+		if (m_AreaMode == ScatterShape.Radius)
 		{
 			m_RadiusAxes = (RadiusAxes)EditorGUILayout.EnumPopup("Axes", m_RadiusAxes);
 			m_Radius = Mathf.Max(0f, EditorGUILayout.FloatField("Radius", m_Radius));
@@ -271,18 +266,31 @@ public class GrygScatter : EditorWindow
 		}
 
 		EditorGUILayout.Space(6);
-		m_MoveAboveCollisions = EditorGUILayout.Toggle("Move Above Collisions", m_MoveAboveCollisions);
-		if (m_MoveAboveCollisions)
+		m_SurfaceMode = (SurfaceMode)EditorGUILayout.EnumPopup("Surface Placement", m_SurfaceMode);
+		if (m_SurfaceMode != SurfaceMode.None)
 		{
 			EditorGUI.indentLevel++;
 			m_SurfaceOffset = Mathf.Max(0f, EditorGUILayout.FloatField("Surface Offset", m_SurfaceOffset));
 
-			int tempMask = EditorGUILayout.MaskField(
-					"Collision Layers",
-					InternalEditorUtility.LayerMaskToConcatenatedLayersMask(m_CollisionMask),
-					InternalEditorUtility.layers
-				);
-			m_CollisionMask = InternalEditorUtility.ConcatenatedLayersMaskToLayerMask(tempMask);
+			bool isDrop = m_SurfaceMode == SurfaceMode.DropToSurface;
+			m_CollisionMask = LayerMaskField(isDrop ? "Surface Layers" : "Collision Layers", m_CollisionMask);
+
+			if (isDrop)
+			{
+				m_BlockerMask = LayerMaskField("Blocker Layers", m_BlockerMask);
+				m_MaxSlope = EditorGUILayout.Slider("Max Slope", m_MaxSlope, 0f, 90f);
+				if (m_AreaMode == ScatterShape.Radius && m_RadiusAxes == RadiusAxes.XZ)
+				{
+					m_DropHeight = Mathf.Max(0f, EditorGUILayout.FloatField("Drop Height", m_DropHeight));
+				}
+
+				EditorGUILayout.HelpBox(
+						m_RandomScatter
+							? "Drops from the top of the area onto the first surface below, retrying points that are too steep or overlap blockers. Matches runtime spawning."
+							: "Drops each evenly spaced point onto the first surface below. Blockers are not checked; enable Random Scatter to preview runtime spawning.",
+						UnityEditor.MessageType.None
+					);
+			}
 
 			EditorGUI.indentLevel--;
 		}
@@ -383,7 +391,7 @@ public class GrygScatter : EditorWindow
 		float cy = EditorPrefs.GetFloat(k_PrefPrefix + "CustomCenterY", 0f);
 		float cz = EditorPrefs.GetFloat(k_PrefPrefix + "CustomCenterZ", 0f);
 		m_CustomCenter = new Vector3(cx, cy, cz);
-		m_AreaMode = (AreaMode)EditorPrefs.GetInt(k_PrefPrefix + "AreaMode", (int)AreaMode.Radius);
+		m_AreaMode = (ScatterShape)EditorPrefs.GetInt(k_PrefPrefix + "AreaMode", (int)ScatterShape.Radius);
 		m_RadiusAxes = (RadiusAxes)EditorPrefs.GetInt(k_PrefPrefix + "RadiusAxes", (int)RadiusAxes.XZ);
 		m_Radius = Mathf.Max(0f, EditorPrefs.GetFloat(k_PrefPrefix + "Radius", 5f));
 		float vx = Mathf.Max(0f, EditorPrefs.GetFloat(k_PrefPrefix + "VolumeX", 10f));
@@ -393,9 +401,16 @@ public class GrygScatter : EditorWindow
 		m_MinSpacing = Mathf.Max(0f, EditorPrefs.GetFloat(k_PrefPrefix + "MinSpacing", 0f));
 		m_RandomScatter = EditorPrefs.GetBool(k_PrefPrefix + "RandomScatter", false);
 		m_IncludeInactive = EditorPrefs.GetBool(k_PrefPrefix + "IncludeInactive", false);
-		m_MoveAboveCollisions = EditorPrefs.GetBool(k_PrefPrefix + "MoveAboveCollisions", false);
+		// Older versions stored a single "Move Above Collisions" toggle.
+		int legacySurfaceMode = EditorPrefs.GetBool(k_PrefPrefix + "MoveAboveCollisions", false)
+			? (int)SurfaceMode.LiftAboveCollisions
+			: (int)SurfaceMode.None;
+		m_SurfaceMode = (SurfaceMode)EditorPrefs.GetInt(k_PrefPrefix + "SurfaceMode", legacySurfaceMode);
 		m_SurfaceOffset = Mathf.Max(0f, EditorPrefs.GetFloat(k_PrefPrefix + "SurfaceOffset", 0f));
 		m_CollisionMask = EditorPrefs.GetInt(k_PrefPrefix + "CollisionMask", ~0);
+		m_BlockerMask = EditorPrefs.GetInt(k_PrefPrefix + "BlockerMask", 0);
+		m_MaxSlope = Mathf.Clamp(EditorPrefs.GetFloat(k_PrefPrefix + "MaxSlope", 90f), 0f, 90f);
+		m_DropHeight = Mathf.Max(0f, EditorPrefs.GetFloat(k_PrefPrefix + "DropHeight", 10f));
 		m_ShowPreviewAppearance = EditorPrefs.GetBool(k_PrefPrefix + "ShowPreviewAppearance", false);
 		float r = EditorPrefs.GetFloat(k_PrefPrefix + "ColorR", 0.15f);
 		float g = EditorPrefs.GetFloat(k_PrefPrefix + "ColorG", 0.9f);
@@ -430,9 +445,12 @@ public class GrygScatter : EditorWindow
 		EditorPrefs.SetFloat(k_PrefPrefix + "MinSpacing", m_MinSpacing);
 		EditorPrefs.SetBool(k_PrefPrefix + "RandomScatter", m_RandomScatter);
 		EditorPrefs.SetBool(k_PrefPrefix + "IncludeInactive", m_IncludeInactive);
-		EditorPrefs.SetBool(k_PrefPrefix + "MoveAboveCollisions", m_MoveAboveCollisions);
+		EditorPrefs.SetInt(k_PrefPrefix + "SurfaceMode", (int)m_SurfaceMode);
 		EditorPrefs.SetFloat(k_PrefPrefix + "SurfaceOffset", m_SurfaceOffset);
 		EditorPrefs.SetInt(k_PrefPrefix + "CollisionMask", m_CollisionMask.value);
+		EditorPrefs.SetInt(k_PrefPrefix + "BlockerMask", m_BlockerMask.value);
+		EditorPrefs.SetFloat(k_PrefPrefix + "MaxSlope", m_MaxSlope);
+		EditorPrefs.SetFloat(k_PrefPrefix + "DropHeight", m_DropHeight);
 		EditorPrefs.SetBool(k_PrefPrefix + "ShowPreviewAppearance", m_ShowPreviewAppearance);
 		EditorPrefs.SetFloat(k_PrefPrefix + "ColorR", m_PreviewColor.r);
 		EditorPrefs.SetFloat(k_PrefPrefix + "ColorG", m_PreviewColor.g);
@@ -520,7 +538,7 @@ public class GrygScatter : EditorWindow
 		}
 		Color wireColor = new Color(m_PreviewColor.r, m_PreviewColor.g, m_PreviewColor.b, 0.95f);
 		Color fillColor = new Color(m_PreviewColor.r, m_PreviewColor.g, m_PreviewColor.b, m_PreviewOpacity);
-		if (m_AreaMode == AreaMode.Radius)
+		if (m_AreaMode == ScatterShape.Radius)
 		{
 			switch (m_RadiusAxes)
 			{
@@ -658,18 +676,7 @@ public class GrygScatter : EditorWindow
 			ClearPendingState();
 			return;
 		}
-		if (m_AreaMode == AreaMode.Radius)
-		{
-			DistributeInRadius(targets);
-		}
-		else
-		{
-			DistributeInVolume(targets);
-		}
-		if (m_MoveAboveCollisions)
-		{
-			LiftTargetsAboveCollisions(targets);
-		}
+		Distribute(targets);
 		SceneView.RepaintAll();
 	}
 	private void SyncSpawnedPreviewCount()
@@ -715,135 +722,65 @@ public class GrygScatter : EditorWindow
 			m_SpawnedPreviewObjects.Add(instance.transform);
 		}
 	}
-	private void DistributeInRadius(List<Transform> targets)
+	private ScatterArea BuildArea()
 	{
-		int count = targets.Count;
-		List<Vector3> placedPositions = new List<Vector3>(count);
-		if (m_RadiusAxes == RadiusAxes.XYZ)
+		return new ScatterArea(m_AreaMode, m_RadiusAxes, m_Radius, m_DropHeight, m_VolumeSize);
+	}
+	private SurfaceSettings BuildSurfaceSettings()
+	{
+		// Rotation is never changed by the tool, so surface alignment stays off.
+		return new SurfaceSettings(m_CollisionMask, m_BlockerMask, m_SurfaceOffset, false, m_MaxSlope);
+	}
+	private void Distribute(List<Transform> targets)
+	{
+		ScatterArea area = BuildArea();
+		System.Random rng = new System.Random();
+		if (m_SurfaceMode == SurfaceMode.DropToSurface && m_RandomScatter)
 		{
-			if (m_RandomScatter)
-			{
-				for (int i = 0; i < count; i++)
-				{
-					Vector3 chosenPos = SampleBestSpacedPosition(
-							placedPositions,
-							() => m_CachedCenter + Random.insideUnitSphere * m_Radius
-						);
-					placedPositions.Add(chosenPos);
-					targets[i].position = chosenPos;
-				}
-			}
-			else
-			{
-				float goldenAngle = Mathf.PI * (3f - Mathf.Sqrt(5f));
-				for (int i = 0; i < count; i++)
-				{
-					float t = (i + 0.5f) / count;
-					float r = m_Radius * Mathf.Pow(t, 1f / 3f);
-					float yDir = 1f - 2f * t;
-					float radialSlice = Mathf.Sqrt(Mathf.Max(0f, 1f - yDir * yDir));
-					float theta = i * goldenAngle;
-					Vector3 offset = new Vector3(
-							Mathf.Cos(theta) * radialSlice,
-							yDir,
-							Mathf.Sin(theta) * radialSlice
-						) * r;
-					targets[i].position = m_CachedCenter + offset;
-				}
-			}
+			PlaceRandomlyOnSurfaces(targets, area, rng);
+			return;
 		}
-		else
+		int count = targets.Count;
+		bool isPlanarRadius = area.Shape == ScatterShape.Radius && area.Axes != RadiusAxes.XYZ;
+		List<Vector3> placedPositions = new List<Vector3>(count);
+		for (int i = 0; i < count; i++)
 		{
-			float goldenAngle = Mathf.PI * (3f - Mathf.Sqrt(5f));
-			for (int i = 0; i < count; i++)
+			Vector3 point = m_RandomScatter
+				? ScatterPlacement.RandomSpacedPoint(area, m_CachedCenter, m_MinSpacing, placedPositions, rng)
+				: m_CachedCenter + ScatterPlacement.EvenOffset(area, i, count);
+			placedPositions.Add(point);
+			if (isPlanarRadius)
 			{
-				Vector3 basePos = m_PendingIsPrefabSpawn
-					? m_CachedCenter
-					: m_OriginalPositions[targets[i]];
-				if (m_RandomScatter)
-				{
-					Vector3 chosenPos = SampleBestSpacedPosition(
-							placedPositions,
-							() => Map2DRadiusToWorld(Random.insideUnitCircle * m_Radius, basePos)
-						);
-					placedPositions.Add(chosenPos);
-					targets[i].position = chosenPos;
-				}
-				else
-				{
-					float distance = m_Radius * Mathf.Sqrt((i + 0.5f) / count);
-					float theta = i * goldenAngle;
-					Vector2 point2D = new Vector2(Mathf.Cos(theta) * distance, Mathf.Sin(theta) * distance);
-					targets[i].position = Map2DRadiusToWorld(point2D, basePos);
-				}
+				// Flat radius modes keep each object's own position on the axis the circle does not cover.
+				Vector3 basePos = m_PendingIsPrefabSpawn ? m_CachedCenter : m_OriginalPositions[targets[i]];
+				point = KeepOffAxis(point, basePos, area.Axes);
 			}
+			targets[i].position = point;
+		}
+		if (m_SurfaceMode == SurfaceMode.LiftAboveCollisions)
+		{
+			LiftTargetsAboveCollisions(targets);
+		}
+		else if (m_SurfaceMode == SurfaceMode.DropToSurface)
+		{
+			DropTargetsToSurfaces(targets, area);
 		}
 	}
-	private Vector3 Map2DRadiusToWorld(Vector2 point2D, Vector3 basePos)
+	private static Vector3 KeepOffAxis(Vector3 point, Vector3 basePos, RadiusAxes axes)
 	{
-		switch (m_RadiusAxes)
+		switch (axes)
 		{
 			case RadiusAxes.XY:
-				return new Vector3(
-						m_CachedCenter.x + point2D.x,
-						m_CachedCenter.y + point2D.y,
-						basePos.z
-					);
+				point.z = basePos.z;
+				break;
 			case RadiusAxes.YZ:
-				return new Vector3(
-						basePos.x,
-						m_CachedCenter.y + point2D.x,
-						m_CachedCenter.z + point2D.y
-					);
+				point.x = basePos.x;
+				break;
 			case RadiusAxes.XZ:
-			default:
-				return new Vector3(
-						m_CachedCenter.x + point2D.x,
-						basePos.y,
-						m_CachedCenter.z + point2D.y
-					);
+				point.y = basePos.y;
+				break;
 		}
-	}
-	private void DistributeInVolume(List<Transform> targets)
-	{
-		int count = targets.Count;
-		Vector3 halfExtents = m_VolumeSize * 0.5f;
-		if (m_RandomScatter)
-		{
-			List<Vector3> placedPositions = new List<Vector3>(count);
-			for (int i = 0; i < count; i++)
-			{
-				Vector3 chosenPos = SampleBestSpacedPosition(
-						placedPositions,
-						() => m_CachedCenter + new Vector3(
-								Random.Range(-halfExtents.x, halfExtents.x),
-								Random.Range(-halfExtents.y, halfExtents.y),
-								Random.Range(-halfExtents.z, halfExtents.z)
-							)
-					);
-				placedPositions.Add(chosenPos);
-				targets[i].position = chosenPos;
-			}
-		}
-		else
-		{
-			GetProportionalGridCounts(count, m_VolumeSize, out int nx, out int ny, out int nz);
-			for (int i = 0; i < count; i++)
-			{
-				int ix = i % nx;
-				int iy = (i / nx) % ny;
-				int iz = i / (nx * ny);
-				float tx = nx > 1 ? (ix / (float)(nx - 1)) - 0.5f : 0f;
-				float ty = ny > 1 ? (iy / (float)(ny - 1)) - 0.5f : 0f;
-				float tz = nz > 1 ? (iz / (float)(nz - 1)) - 0.5f : 0f;
-				Vector3 offset = new Vector3(
-						tx * m_VolumeSize.x,
-						ty * m_VolumeSize.y,
-						tz * m_VolumeSize.z
-					);
-				targets[i].position = m_CachedCenter + offset;
-			}
-		}
+		return point;
 	}
 	private void LiftTargetsAboveCollisions(List<Transform> targets)
 	{
@@ -852,185 +789,101 @@ public class GrygScatter : EditorWindow
 		{
 			Transform target = targets[i];
 			if (target == null) continue;
-			target.position = ResolveAboveColliders(target, target.position, ignoredRoots, m_SurfaceOffset);
-		}
-	}
-	private Vector3 ResolveAboveColliders(Transform target, Vector3 candidatePos, HashSet<Transform> ignoredRoots, float clearance)
-	{
-		Vector3 resolvedPos = candidatePos;
-		GetTargetBoundsMetrics(target, out Vector3 halfExtents, out float pivotToBottomOffset);
-		Terrain[] terrains = Terrain.activeTerrains;
-		if (terrains != null)
-		{
-			for (int i = 0; i < terrains.Length; i++)
-			{
-				Terrain terrain = terrains[i];
-				if (terrain == null || terrain.terrainData == null) continue;
-				int terrainLayerBit = 1 << terrain.gameObject.layer;
-				if ((m_CollisionMask.value & terrainLayerBit) == 0) continue;
-				Vector3 tPos = terrain.transform.position;
-				Vector3 tSize = terrain.terrainData.size;
-				if (resolvedPos.x >= tPos.x && resolvedPos.x <= tPos.x + tSize.x &&
-				    resolvedPos.z >= tPos.z && resolvedPos.z <= tPos.z + tSize.z)
-				{
-					float minTerrainY = terrain.SampleHeight(resolvedPos) + tPos.y + pivotToBottomOffset + clearance;
-					if (resolvedPos.y < minTerrainY)
-					{
-						resolvedPos.y = minTerrainY;
-					}
-				}
-			}
-		}
-		for (int pass = 0; pass < k_MaxLiftPasses; pass++)
-		{
-			Vector3 boxCenter = resolvedPos + Vector3.up * (halfExtents.y - pivotToBottomOffset);
-			Collider[] hits = Physics.OverlapBox(
-					boxCenter,
-					halfExtents,
+			Footprint footprint = Footprint.Measure(target.gameObject, m_IncludeInactive);
+			target.position = ScatterPlacement.LiftAboveColliders(
+					target.position,
 					target.rotation,
+					footprint,
 					m_CollisionMask,
-					QueryTriggerInteraction.Ignore
+					m_SurfaceOffset,
+					ignoredRoots
 				);
-			float highestHitTopY = float.MinValue;
-			bool foundObstacle = false;
-			for (int i = 0; i < hits.Length; i++)
-			{
-				Collider col = hits[i];
-				if (col == null || col is TerrainCollider || IsChildOfIgnoredRoot(col.transform, ignoredRoots))
-				{
-					continue;
-				}
-				float topY = col.bounds.max.y;
-				if (topY > highestHitTopY)
-				{
-					highestHitTopY = topY;
-					foundObstacle = true;
-				}
-			}
-			if (!foundObstacle) break;
-			float requiredY = highestHitTopY + pivotToBottomOffset + clearance;
-			if (requiredY <= resolvedPos.y + 0.0001f) break;
-			resolvedPos.y = requiredY;
 		}
-		return resolvedPos;
 	}
-	private void GetTargetBoundsMetrics(Transform target, out Vector3 halfExtents, out float pivotToBottomOffset)
+	private void DropTargetsToSurfaces(List<Transform> targets, ScatterArea area)
 	{
-		Bounds combinedBounds = new Bounds(target.position, Vector3.zero);
-		bool hasBounds = false;
-		Collider[] colliders = target.GetComponentsInChildren<Collider>(m_IncludeInactive);
-		for (int i = 0; i < colliders.Length; i++)
+		HashSet<Transform> ignoredRoots = new HashSet<Transform>(targets);
+		SurfaceSettings surface = BuildSurfaceSettings();
+		float top = m_CachedCenter.y + area.HalfHeight;
+		float bottom = m_CachedCenter.y - area.HalfHeight;
+		int failures = 0;
+		for (int i = 0; i < targets.Count; i++)
 		{
-			if (colliders[i] == null || colliders[i].isTrigger) continue;
-			if (!hasBounds)
+			Transform target = targets[i];
+			if (target == null) continue;
+			Footprint footprint = Footprint.Measure(target.gameObject, m_IncludeInactive);
+			if (ScatterPlacement.TryDropToSurface(
+					    target.position,
+					    top,
+					    bottom,
+					    footprint,
+					    target.rotation,
+					    surface,
+					    ignoredRoots,
+					    out Pose pose,
+					    out _
+				    ))
 			{
-				combinedBounds = colliders[i].bounds;
-				hasBounds = true;
+				target.position = pose.position;
 			}
 			else
 			{
-				combinedBounds.Encapsulate(colliders[i].bounds);
+				failures++;
 			}
 		}
-		if (!hasBounds)
-		{
-			Renderer[] renderers = target.GetComponentsInChildren<Renderer>(m_IncludeInactive);
-			for (int i = 0; i < renderers.Length; i++)
-			{
-				if (renderers[i] == null) continue;
-				if (!hasBounds)
-				{
-					combinedBounds = renderers[i].bounds;
-					hasBounds = true;
-				}
-				else
-				{
-					combinedBounds.Encapsulate(renderers[i].bounds);
-				}
-			}
-		}
-		if (!hasBounds)
-		{
-			halfExtents = new Vector3(0.05f, 0.05f, 0.05f);
-			pivotToBottomOffset = 0f;
-			return;
-		}
-		halfExtents = Vector3.Max(combinedBounds.extents, new Vector3(0.01f, 0.01f, 0.01f));
-		pivotToBottomOffset = Mathf.Max(0f, target.position.y - combinedBounds.min.y);
+		LogPlacementFailures(failures);
 	}
-	private bool IsChildOfIgnoredRoot(Transform candidate, HashSet<Transform> ignoredRoots)
+	private void PlaceRandomlyOnSurfaces(List<Transform> targets, ScatterArea area, System.Random rng)
 	{
-		Transform current = candidate;
-		while (current != null)
+		HashSet<Transform> ignoredRoots = new HashSet<Transform>(targets);
+		SurfaceSettings surface = BuildSurfaceSettings();
+		List<Vector3> placedPositions = new List<Vector3>(targets.Count);
+		int failures = 0;
+		for (int i = 0; i < targets.Count; i++)
 		{
-			if (ignoredRoots.Contains(current))
+			Transform target = targets[i];
+			if (target == null) continue;
+			Footprint footprint = Footprint.Measure(target.gameObject, m_IncludeInactive);
+			if (ScatterPlacement.TryFindPlacement(
+					    area,
+					    m_CachedCenter,
+					    Quaternion.identity,
+					    surface,
+					    footprint,
+					    target.rotation,
+					    m_MinSpacing,
+					    placedPositions,
+					    rng,
+					    out Pose pose,
+					    ignoredRoots
+				    ))
 			{
-				return true;
+				target.position = pose.position;
 			}
-			current = current.parent;
+			else
+			{
+				// Leave it somewhere visible in the area so it can be found and fixed by hand.
+				target.position = m_CachedCenter + ScatterPlacement.RandomOffset(area, rng);
+				failures++;
+			}
 		}
-		return false;
+		LogPlacementFailures(failures);
 	}
-	private Vector3 SampleBestSpacedPosition(List<Vector3> placedPositions, System.Func<Vector3> candidateGenerator)
+	private static void LogPlacementFailures(int failures)
 	{
-		if (m_MinSpacing <= 0f || placedPositions.Count == 0)
+		if (failures > 0)
 		{
-			return candidateGenerator();
+			Debug.LogWarning($"GrygScatter: {failures} object(s) found no valid surface in the area and were left unplaced.");
 		}
-		float minSpacingSqr = m_MinSpacing * m_MinSpacing;
-		Vector3 bestCandidate = Vector3.zero;
-		float bestNearestDistSqr = -1f;
-		for (int attempt = 0; attempt < k_MaxPlacementAttempts; attempt++)
-		{
-			Vector3 candidate = candidateGenerator();
-			float nearestDistSqr = float.MaxValue;
-			for (int j = 0; j < placedPositions.Count; j++)
-			{
-				float distSqr = (candidate - placedPositions[j]).sqrMagnitude;
-				if (distSqr < nearestDistSqr)
-				{
-					nearestDistSqr = distSqr;
-				}
-			}
-			if (nearestDistSqr >= minSpacingSqr)
-			{
-				return candidate;
-			}
-			if (nearestDistSqr > bestNearestDistSqr)
-			{
-				bestNearestDistSqr = nearestDistSqr;
-				bestCandidate = candidate;
-			}
-		}
-		return bestCandidate;
 	}
-	private void GetProportionalGridCounts(int count, Vector3 size, out int nx, out int ny, out int nz)
+	private static LayerMask LayerMaskField(string label, LayerMask mask)
 	{
-		float sx = size.x > 0.0001f ? size.x : 0f;
-		float sy = size.y > 0.0001f ? size.y : 0f;
-		float sz = size.z > 0.0001f ? size.z : 0f;
-		int activeAxes = (sx > 0f ? 1 : 0) + (sy > 0f ? 1 : 0) + (sz > 0f ? 1 : 0);
-		if (activeAxes == 0 || count <= 1)
-		{
-			nx = 1;
-			ny = 1;
-			nz = 1;
-			return;
-		}
-		float product = (sx > 0f ? sx : 1f) * (sy > 0f ? sy : 1f) * (sz > 0f ? sz : 1f);
-		float scale = Mathf.Pow(count / product, 1f / activeAxes);
-		nx = sx > 0f ? Mathf.Max(1, Mathf.RoundToInt(sx * scale)) : 1;
-		ny = sy > 0f ? Mathf.Max(1, Mathf.RoundToInt(sy * scale)) : 1;
-		nz = sz > 0f ? Mathf.Max(1, Mathf.RoundToInt(sz * scale)) : 1;
-		while (nx * ny * nz < count)
-		{
-			float rx = sx > 0f ? sx / nx : -1f;
-			float ry = sy > 0f ? sy / ny : -1f;
-			float rz = sz > 0f ? sz / nz : -1f;
-			if (rx >= ry && rx >= rz) nx++;
-			else if (ry >= rx && ry >= rz) ny++;
-			else nz++;
-		}
+		int tempMask = EditorGUILayout.MaskField(
+				label,
+				InternalEditorUtility.LayerMaskToConcatenatedLayersMask(mask),
+				InternalEditorUtility.layers
+			);
+		return InternalEditorUtility.ConcatenatedLayersMaskToLayerMask(tempMask);
 	}
 	private void RevertPreview()
 	{

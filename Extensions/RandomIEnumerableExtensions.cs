@@ -112,7 +112,7 @@ namespace GrygTools.Utils.Extensions
 
 			if (predicate == null)
 			{
-				value = sourceList.RandomValue();
+				value = sourceList.RandomValue(r);
 				return true;
 			}
 			
@@ -205,7 +205,7 @@ namespace GrygTools.Utils.Extensions
 			
 			if (predicate == null)
 			{
-				value = sourceArray.RandomValue();
+				value = sourceArray.RandomValue(r);
 				return true;
 			}
 			

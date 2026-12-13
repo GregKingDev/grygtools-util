@@ -13,7 +13,7 @@ namespace GrygTools.Utils.Core
 	{
 		[HideInInspector]
 		public string name = "Weighted Entry";
-		
+
 		[Min(0)]
 		public uint Weight;
 		public T Contents;
@@ -24,23 +24,41 @@ namespace GrygTools.Utils.Core
 			this.Contents = contents;
 		}
 	}
-	
+
+	/// <summary>
+	/// List of entries picked at random in proportion to their weight. Entries with a weight of 0 are never picked by the
+	/// weighted methods. Every random method has an overload taking a System.Random for seeded, reproducible results.
+	/// Without one, RandomUnweightedValue() uses the shared RandomIEnumerableExtensions instance and the rest use UnityEngine.Random.
+	/// </summary>
 	[Serializable]
 	public class WeightedList<T> : IEnumerable<T>, ISerializationCallbackReceiver
 	{
 		[HideInInspector]
-		public string name = $"Weighted {nameof(T)}";
-		
+		public string name = $"Weighted {typeof(T).Name}";
+
 		[ReadOnly]
 		[SerializeField]
 		private uint m_TotalWeight = 0;
 
 		[SerializeField]
 		private List<WeightedListEntry<T>> m_Entries = new();
-		
+
 		private bool m_Initialized = false;
 		public int Count => m_Entries.Count;
 		public bool IsEmpty => m_Entries.Count <= 0;
+
+		public uint TotalWeight
+		{
+			get
+			{
+				EnsureTallied();
+				return m_TotalWeight;
+			}
+		}
+
+		public T this[int index] => m_Entries[index].Contents;
+
+		public uint GetWeight(int index) => m_Entries[index].Weight;
 
 		public void Add(uint weight, T content)
 		{
@@ -50,138 +68,117 @@ namespace GrygTools.Utils.Core
 
 		public void Combine(WeightedList<T> otherList)
 		{
-			m_TotalWeight += otherList.m_TotalWeight;
+			m_TotalWeight += otherList.TotalWeight;
 			m_Entries.AddRange(otherList.m_Entries);
 		}
 
 		public void RemoveAtIndex(int index)
 		{
-			if (m_Entries.Count <= index)
+			if (index < 0 || index >= m_Entries.Count)
 			{
-				throw new($"Index {index} out of bounds");
+				throw new ArgumentOutOfRangeException(nameof(index), $"Index {index} out of bounds");
 			}
-			var entry = m_Entries[index];
-			m_TotalWeight -= entry.Weight;
+			m_TotalWeight -= m_Entries[index].Weight;
 			m_Entries.RemoveAt(index);
 		}
 
 		public void RemoveRange(int index, int count)
 		{
-			if (m_Entries.Count <= index + count)
+			if (index < 0 || count < 0 || index + count > m_Entries.Count)
 			{
-				throw new($"Index {index + count} out of bounds");
+				throw new ArgumentOutOfRangeException(nameof(count), $"Range {index} to {index + count} out of bounds");
 			}
-			for (int i = index; i < count; i++)
+			for (int i = index; i < index + count; i++)
 			{
 				m_TotalWeight -= m_Entries[i].Weight;
 			}
 			m_Entries.RemoveRange(index, count);
 		}
-		
+
+		public void Clear()
+		{
+			m_Entries.Clear();
+			m_TotalWeight = 0;
+		}
+
+#region Unweighted
+
 		public T RandomUnweightedValue()
 		{
 			if (m_Entries.Count <= 0)
 			{
-				throw new("Weighted List is empty, unable to get random entry");
+				throw new InvalidOperationException("Weighted List is empty, unable to get random entry");
 			}
 			return m_Entries.RandomValue().Contents;
 		}
-		
+
+		public T RandomUnweightedValue(System.Random rng)
+		{
+			if (m_Entries.Count <= 0)
+			{
+				throw new InvalidOperationException("Weighted List is empty, unable to get random entry");
+			}
+			return m_Entries.RandomValue(rng).Contents;
+		}
+
 		public bool TryRandomUnweightedValue(Predicate<T> predicate, out T value)
 		{
-			if (m_Entries.Count <= 0)
-			{
-				value = default(T);
-				return false;
-			}
-
-			List<WeightedListEntry<T>> validEntries = new List<WeightedListEntry<T>>();
-			foreach (WeightedListEntry<T> entry in m_Entries)
-			{
-				if (predicate == null || predicate(entry.Contents))
-				{
-					validEntries.Add(entry);
-				}
-			}
-			
-			if (validEntries.Count <= 0)
-			{
-				value = default(T);
-				return false;
-			}
-
-			value =  validEntries[Random.Range(0, (int)validEntries.Count)].Contents;
-			return true;
+			return TryPickUnweighted(null, predicate, out value);
 		}
 
+		public bool TryRandomUnweightedValue(System.Random rng, Predicate<T> predicate, out T value)
+		{
+			return TryPickUnweighted(rng, predicate, out value);
+		}
+
+#endregion
+
+#region Weighted
+
+		/// <summary> Weighted random entry. Throws if the list is empty or every weight is 0. </summary>
 		public T RandomValue()
 		{
-			if(m_Initialized == false)
-			{
-				TallyWeight();
-				m_Initialized = true;
-			}
-			
-			if (m_Entries.Count <= 0)
-			{
-				throw new("Weighted List is empty, unable to get random entry");
-			}
-			
-			int target = Random.Range(0, (int)m_TotalWeight);
-			uint runningWeight = 0;
-			for (int i = 0; i < m_Entries.Count; i++)
-			{
-				runningWeight += m_Entries[i].Weight;
-				if (target < runningWeight && m_Entries[i].Weight > 0)
-				{
-					return m_Entries[i].Contents;
-				}
-			}
-			
-			throw new($"Weighted List failed to get random entry");
+			return RandomValue(null);
 		}
 
-		public bool TryGetRandomValue(Predicate<T> predicate, out T value)
+		/// <summary> Weighted random entry using <paramref name="rng"/>. Throws if the list is empty or every weight is 0. </summary>
+		public T RandomValue(System.Random rng)
 		{
 			if (m_Entries.Count <= 0)
 			{
-				value = default(T);
-				return false;
+				throw new InvalidOperationException("Weighted List is empty, unable to get random entry");
 			}
-
-			if (predicate == null)
+			if (!TryPickWeighted(rng, null, out T value))
 			{
-				value = RandomValue();
-				return true;
+				throw new InvalidOperationException("Weighted List has no entries with a weight above 0");
 			}
-			
-			List<WeightedListEntry<T>> validEntries = new List<WeightedListEntry<T>>();
-			uint newTally = 0;
-			foreach (WeightedListEntry<T> entry in m_Entries)
-			{
-				if (predicate(entry.Contents))
-				{
-					newTally += entry.Weight;
-					validEntries.Add(entry);
-				}
-			}
-			
-			int target = Random.Range(0, (int)newTally);
-			uint runningTally = 0;
-			for (int i = 0; i < validEntries.Count; i++)
-			{
-				runningTally += validEntries[i].Weight;
-				if (target < runningTally && validEntries[i].Weight > 0)
-				{
-					value = validEntries[i].Contents;
-					return true;
-				}
-			}
-			
-			value = default(T);
-			return false;
+			return value;
 		}
-		
+
+		/// <summary> Weighted random entry. False if the list is empty or every weight is 0. </summary>
+		public bool TryGetRandomValue(out T value)
+		{
+			return TryPickWeighted(null, null, out value);
+		}
+
+		public bool TryGetRandomValue(System.Random rng, out T value)
+		{
+			return TryPickWeighted(rng, null, out value);
+		}
+
+		/// <summary> Weighted random entry among those matching <paramref name="predicate"/>. False if none match or all matches weigh 0. </summary>
+		public bool TryGetRandomValue(Predicate<T> predicate, out T value)
+		{
+			return TryPickWeighted(null, predicate, out value);
+		}
+
+		public bool TryGetRandomValue(System.Random rng, Predicate<T> predicate, out T value)
+		{
+			return TryPickWeighted(rng, predicate, out value);
+		}
+
+#endregion
+
 		public IEnumerator<T> GetEnumerator()
 		{
 			foreach (var item in m_Entries)
@@ -191,6 +188,97 @@ namespace GrygTools.Utils.Core
 		}
 		IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
 
+		/// <summary> Weighted pick among entries matching the predicate. A null rng uses UnityEngine.Random. </summary>
+		private bool TryPickWeighted(System.Random rng, Predicate<T> predicate, out T value)
+		{
+			value = default(T);
+			uint total = 0;
+			if (predicate == null)
+			{
+				total = TotalWeight;
+			}
+			else
+			{
+				for (int i = 0; i < m_Entries.Count; i++)
+				{
+					if (predicate(m_Entries[i].Contents))
+					{
+						total += m_Entries[i].Weight;
+					}
+				}
+			}
+
+			if (total == 0)
+			{
+				return false;
+			}
+
+			int range = total > int.MaxValue ? int.MaxValue : (int)total;
+			uint target = (uint)(rng == null ? Random.Range(0, range) : rng.Next(range));
+			uint runningWeight = 0;
+			for (int i = 0; i < m_Entries.Count; i++)
+			{
+				WeightedListEntry<T> entry = m_Entries[i];
+				if (entry.Weight == 0 || (predicate != null && !predicate(entry.Contents)))
+				{
+					continue;
+				}
+
+				runningWeight += entry.Weight;
+				if (target < runningWeight)
+				{
+					value = entry.Contents;
+					return true;
+				}
+			}
+			return false;
+		}
+
+		/// <summary> Uniform pick among entries matching the predicate. A null rng uses UnityEngine.Random. </summary>
+		private bool TryPickUnweighted(System.Random rng, Predicate<T> predicate, out T value)
+		{
+			value = default(T);
+			int matchCount = 0;
+			for (int i = 0; i < m_Entries.Count; i++)
+			{
+				if (predicate == null || predicate(m_Entries[i].Contents))
+				{
+					matchCount++;
+				}
+			}
+
+			if (matchCount == 0)
+			{
+				return false;
+			}
+
+			int target = rng == null ? Random.Range(0, matchCount) : rng.Next(matchCount);
+			for (int i = 0; i < m_Entries.Count; i++)
+			{
+				if (predicate != null && !predicate(m_Entries[i].Contents))
+				{
+					continue;
+				}
+
+				if (target == 0)
+				{
+					value = m_Entries[i].Contents;
+					return true;
+				}
+				target--;
+			}
+			return false;
+		}
+
+		private void EnsureTallied()
+		{
+			if (!m_Initialized)
+			{
+				TallyWeight();
+				m_Initialized = true;
+			}
+		}
+
 		private void TallyWeight()
 		{
 			m_TotalWeight = 0;
@@ -199,8 +287,8 @@ namespace GrygTools.Utils.Core
 				m_TotalWeight += entry.Weight;
 			}
 		}
-		
-		public void OnBeforeSerialize() { }
+
+		public void OnBeforeSerialize() {}
 
 		public void OnAfterDeserialize()
 		{
