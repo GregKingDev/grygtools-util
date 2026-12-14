@@ -153,10 +153,11 @@ namespace GrygTools.Utils.Placement
 		/// <param name="itemRotation">Rotation of the object before any surface alignment. Usually a random yaw.</param>
 		/// <param name="ignoredRoots">Transforms (and their children) that are neither surfaces nor blockers, such as the object itself.</param>
 		/// <param name="requireSurface">When false, points with no surface below them are used as they are, leaving the object in mid-air.</param>
+		/// <param name="isAllowed">Optional extra rule. Return false to reject a position and try another.</param>
 		public static bool TryFindPlacement(in ScatterArea area, Vector3 center, Quaternion areaRotation,
 			in SurfaceSettings surface, in Footprint footprint, Quaternion itemRotation, float minSpacing,
 			List<Vector3> placed, Random rng, out Pose pose, HashSet<Transform> ignoredRoots = null,
-			int maxAttempts = c_DefaultMaxAttempts, bool requireSurface = true)
+			int maxAttempts = c_DefaultMaxAttempts, bool requireSurface = true, System.Predicate<Pose> isAllowed = null)
 		{
 			Quaternion areaYaw = YawOnly(areaRotation);
 			float halfHeight = area.HalfHeight;
@@ -184,6 +185,11 @@ namespace GrygTools.Utils.Placement
 					// In mid-air, surfaces block too. Otherwise objects could end up partly inside one.
 					pose = new Pose(point, itemRotation);
 					blockerMask |= surface.SurfaceMask;
+				}
+
+				if (isAllowed != null && !isAllowed(pose))
+				{
+					continue;
 				}
 
 				if (!HasClearance(pose.position, pose.rotation, footprint, blockerMask, surfaceCollider, ignoredRoots))
